@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from dltop.metrics import MetricStore, WindowStats
@@ -53,3 +56,36 @@ def test_stats_empty_window_is_none() -> None:
     assert store.stats("x", window_s=60.0) is None
     store.record("x", float("inf"), ts=1.0)
     assert store.stats("x", window_s=60.0, now=1.0) is None
+
+
+def test_window_read_survives_concurrent_appends() -> None:
+    """Stats walk a deque in Python; a background scrape must not invalidate that iterator."""
+    store = MetricStore(maxlen=512)
+    for i in range(512):
+        store.record("x", float(i), ts=float(i))
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer() -> None:
+        i = 0
+        while not stop.is_set():
+            store.record("x", float(i), ts=float(i))
+            i += 1
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                store.window_values("x", window_s=1e18, now=1e18)
+                store.stats("x", window_s=1e18, now=1e18)
+            except RuntimeError as exc:
+                errors.append(exc)
+                stop.set()
+
+    threads = [threading.Thread(target=writer), *[threading.Thread(target=reader) for _ in range(4)]]
+    for thread in threads:
+        thread.start()
+    time.sleep(0.5)
+    stop.set()
+    for thread in threads:
+        thread.join(timeout=2)
+    assert not errors, errors[0]
